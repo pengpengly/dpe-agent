@@ -1,0 +1,84 @@
+{
+  "name": "customer_order_etl",
+  "description": "客户订单数据处理管道",
+  "kind": "pipeline",
+  "config": {},
+  "workflow": {
+    "metadata": {
+      "kind": "pipeline",
+      "name": "customer_order_etl",
+      "description": "客户订单数据处理管道",
+      "version": "1.0.0",
+      "owner": "data_team"
+    },
+    "nodes": [
+      {
+        "node": {
+          "id": "order_input",
+          "type": "Input.Dataset",
+          "dataset": "order",
+          "description": "读取订单原始数据"
+        }
+      },
+      {
+        "node": {
+          "id": "customer_input",
+          "type": "Input.Dataset",
+          "dataset": "customer",
+          "description": "读取客户基础信息"
+        }
+      },
+      {
+        "node": {
+          "id": "clean_orders",
+          "type": "Transform",
+          "transaction": "SNAPSHOT",
+          "description": "清洗订单数据，处理异常值",
+          "deps": ["order_input"],
+          "sql": "SELECT transaction_id, customer_id, amount, transaction_date, product_id, quantity, CASE WHEN amount < 0 THEN 0 ELSE amount END as cleaned_amount, CURRENT_TIMESTAMP as processed_at FROM {{order_input.output.table_name}} WHERE amount IS NOT NULL AND customer_id IS NOT NULL AND transaction_date IS NOT NULL"
+        }
+      },
+      {
+        "node": {
+          "id": "clean_customers",
+          "type": "Transform",
+          "transaction": "SNAPSHOT",
+          "description": "清洗客户数据，标准化格式",
+          "deps": ["customer_input"],
+          "sql": "SELECT customer_id, TRIM(name) as name, LOWER(TRIM(email)) as email, customer_tier, risk_score, created_at, CURRENT_TIMESTAMP as processed_at FROM {{customer_input.output.table_name}} WHERE customer_id IS NOT NULL AND name IS NOT NULL AND email IS NOT NULL"
+        }
+      },
+      {
+        "node": {
+          "id": "join_orders_customers",
+          "type": "Transform",
+          "transaction": "SNAPSHOT",
+          "description": "关联订单和客户信息",
+          "deps": ["clean_orders", "clean_customers"],
+          "sql": "SELECT o.transaction_id, o.customer_id, o.cleaned_amount as amount, o.transaction_date, o.product_id, o.quantity, o.processed_at, c.name, c.email, c.customer_tier, c.risk_score, c.created_at as customer_created_at FROM {{clean_orders.output.table_name}} o INNER JOIN {{clean_customers.output.table_name}} c ON o.customer_id = c.customer_id"
+        }
+      },
+      {
+        "node": {
+          "id": "customer_summary",
+          "type": "Transform",
+          "transaction": "SNAPSHOT",
+          "description": "计算客户消费汇总统计",
+          "deps": ["join_orders_customers"],
+          "sql": "SELECT customer_id, name, email, customer_tier, risk_score, COUNT(*) as total_transactions, SUM(amount) as total_spent, AVG(amount) as avg_transaction_amount, MIN(transaction_date) as first_transaction_date, MAX(transaction_date) as last_transaction_date, COUNT(DISTINCT product_id) as unique_products, SUM(quantity) as total_quantity, CURRENT_TIMESTAMP as summary_created_at FROM {{join_orders_customers.output.table_name}} GROUP BY customer_id, name, email, customer_tier, risk_score HAVING COUNT(*) > 0 ORDER BY total_spent DESC"
+        }
+      },
+      {
+        "node": {
+          "id": "final_report",
+          "type": "Output.Dataset",
+          "description": "生成最终客户报告",
+          "deps": ["customer_summary"],
+          "output": "customer_final_report",
+          "transaction": "SNAPSHOT",
+          "sql": "SELECT customer_id, name, email, customer_tier, risk_score, total_transactions, total_spent, avg_transaction_amount, first_transaction_date, last_transaction_date, unique_products, total_quantity, CASE WHEN total_spent >= 10000 THEN 'VIP' WHEN total_spent >= 5000 THEN 'Gold' WHEN total_spent >= 1000 THEN 'Silver' ELSE 'Bronze' END as spending_tier, summary_created_at, CURRENT_TIMESTAMP as report_generated_at FROM {{customer_summary.output.table_name}}"
+        }
+      }
+    ]
+  }
+}
